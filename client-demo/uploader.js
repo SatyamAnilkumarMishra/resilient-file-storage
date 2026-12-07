@@ -1,215 +1,202 @@
 /**
- * Standalone Client Uploader Demo Script
- * Demonstrates client-side chunking, parallel presigned uploads, network drop simulation, and automatic resume recovery.
+ * Standalone client demo for chunked, resumable multipart uploads.
  * Usage: node client-demo/uploader.js [--simulate-drop]
  */
 const http = require('http');
 const crypto = require('crypto');
+const { setTimeout: sleep } = require('timers/promises');
 
-const PORT = process.env.PORT || 3000;
-const BASE_URL = `http://localhost:${PORT}`;
+const PORT = Number(process.env.PORT) || 3000;
+const CHUNK_SIZE_BYTES = 5 * 1024 * 1024;
+const TOTAL_CHUNKS = 3;
 
-function makeRequest(options, body = null) {
+function httpRequest(targetUrl, { method = 'GET', headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          resolve({ statusCode: res.statusCode, data: JSON.parse(data), headers: res.headers });
-        } catch (e) {
-          resolve({ statusCode: res.statusCode, raw: data, headers: res.headers });
-        }
-      });
-    });
-    req.on('error', err => reject(err));
-    if (body) {
-      req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    const url = new URL(targetUrl);
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers,
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          let data;
+          try {
+            data = JSON.parse(raw);
+          } catch {
+            data = undefined;
+          }
+          resolve({ statusCode: res.statusCode, data, raw, headers: res.headers });
+        });
+      }
+    );
+
+    req.on('error', reject);
+    if (body !== null && body !== undefined) {
+      req.write(Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body));
     }
     req.end();
   });
 }
 
-function uploadBufferToMockUrl(uploadUrl, buffer) {
-  return new Promise((resolve, reject) => {
-    const urlObj = new URL(uploadUrl);
-    const options = {
-      hostname: urlObj.hostname,
-      port: urlObj.port,
-      path: urlObj.pathname + urlObj.search,
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': buffer.length
-      }
-    };
-    const req = http.request(options, res => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          resolve({ statusCode: res.statusCode, data: JSON.parse(data) });
-        } catch (e) {
-          resolve({ statusCode: res.statusCode, raw: data });
-        }
-      });
-    });
-    req.on('error', reject);
-    req.write(buffer);
-    req.end();
+async function apiRequest(path, { method = 'GET', token = null, body = null } = {}) {
+  const headers = {};
+  if (body !== null && body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await httpRequest(`http://localhost:${PORT}${path}`, { method, headers, body });
+  if (res.statusCode >= 400) {
+    const detail = res.data ? JSON.stringify(res.data) : res.raw;
+    throw new Error(`${method} ${path} failed (${res.statusCode}): ${detail}`);
+  }
+  return res;
+}
+
+async function uploadAndConfirmChunk({ uploadId, chunkNum, chunkUrl, buffer, token }) {
+  const putRes = await httpRequest(chunkUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': buffer.length,
+    },
+    body: buffer,
   });
+
+  if (putRes.statusCode >= 400) {
+    throw new Error(`Chunk ${chunkNum} upload failed (${putRes.statusCode})`);
+  }
+
+  const etag = putRes.data?.etag;
+  await apiRequest(`/api/uploads/${uploadId}/chunks/${chunkNum}/confirm`, {
+    method: 'POST',
+    token,
+    body: { etag },
+  });
+
+  return etag;
+}
+
+function getChunkBuffer(fileBuffer, chunkNum, chunkSize) {
+  const start = (chunkNum - 1) * chunkSize;
+  const end = Math.min(start + chunkSize, fileBuffer.length);
+  return fileBuffer.subarray(start, end);
 }
 
 async function runDemo() {
   const simulateDrop = process.argv.includes('--simulate-drop');
+  console.log(`Resilient Uploader Demo (simulateDrop=${simulateDrop})`);
 
-  console.log('==================================================================');
-  console.log('  RESILIENT MULTIPART UPLOADER CLIENT DEMO');
-  console.log(`  Simulate Network Disconnect: ${simulateDrop ? 'YES' : 'NO'}`);
-  console.log('==================================================================\n');
-
-  // 1. Authenticate / Register
   const email = `uploader_${Date.now()}@demo.com`;
-  console.log(`[1] Registering user: ${email}...`);
-  const regRes = await makeRequest({
-    hostname: 'localhost',
-    port: PORT,
-    path: '/api/auth/register',
+  console.log(`[1] Registering user: ${email}`);
+  const regRes = await apiRequest('/api/auth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' }
-  }, JSON.stringify({ email, password: 'demoPassword123' }));
-
+    body: { email, password: 'demoPassword123' },
+  });
   const token = regRes.data.token;
-  console.log('    ✓ Auth successful. JWT Token obtained.');
+  console.log('    Authenticated, JWT obtained.');
 
-  // 2. Generate Simulated Large File Buffer (15MB = 3 x 5MB chunks)
-  const chunkSize = 5 * 1024 * 1024; // 5MB
-  const totalChunks = 3;
-  const totalSize = chunkSize * totalChunks;
+  const totalSize = CHUNK_SIZE_BYTES * TOTAL_CHUNKS;
   const fileBuffer = Buffer.alloc(totalSize, 'X');
   const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
 
-  console.log(`\n[2] Preparing file: demo_large_file.iso (${(totalSize / 1024 / 1024).toFixed(1)} MB)`);
-  console.log(`    SHA-256 Checksum: ${fileHash}`);
-  console.log(`    Chunk Size: ${(chunkSize / 1024 / 1024).toFixed(1)} MB | Total Chunks: ${totalChunks}`);
+  console.log(
+    `[2] Prepared demo_large_file.iso (${(totalSize / 1024 / 1024).toFixed(1)} MB, ${TOTAL_CHUNKS} chunks, sha256=${fileHash})`
+  );
 
-  // 3. Initiate Upload Session
-  console.log('\n[3] Requesting Upload Session from Server...');
-  const initRes = await makeRequest({
-    hostname: 'localhost',
-    port: PORT,
-    path: '/api/uploads/init',
+  console.log('[3] Initializing upload session');
+  const initRes = await apiRequest('/api/uploads/init', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
-    }
-  }, JSON.stringify({
-    fileName: 'demo_large_file.iso',
-    sizeBytes: totalSize,
-    fileHash,
-    chunkSizeBytes: chunkSize
-  }));
+    token,
+    body: {
+      fileName: 'demo_large_file.iso',
+      sizeBytes: totalSize,
+      fileHash,
+      chunkSizeBytes: CHUNK_SIZE_BYTES,
+    },
+  });
 
   if (initRes.data.deduplicated) {
-    console.log('    ✓ File was instantly deduplicated! No upload required.');
+    console.log('    File deduplicated; upload skipped.');
     return;
   }
 
-  const uploadId = initRes.data.uploadId;
-  const chunkUrls = initRes.data.chunkUrls;
-  console.log(`    ✓ Session Created! Upload ID: ${uploadId}`);
+  const { uploadId, chunkUrls } = initRes.data;
+  console.log(`    Session created: ${uploadId}`);
 
-  // 4. Upload Chunks
   if (simulateDrop) {
-    console.log('\n[4] Uploading Chunk 1...');
-    const chunk1Buf = fileBuffer.subarray(0, chunkSize);
-    const putRes1 = await uploadBufferToMockUrl(chunkUrls[0].url, chunk1Buf);
-    await makeRequest({
-      hostname: 'localhost',
-      port: PORT,
-      path: `/api/uploads/${uploadId}/chunks/1/confirm`,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }
-    }, JSON.stringify({ etag: putRes1.data.etag }));
-    console.log('    ✓ Chunk 1 Uploaded & Confirmed [ETag: ' + putRes1.data.etag + ']');
-
-    console.log('\n  ❌ SIMULATED NETWORK FAILURE! Connection dropped mid-upload during Chunk 2 transfer.');
-    console.log('  ----------------------------------------------------------------------------------');
-    console.log('  Pausing 2 seconds... simulating client recovery/browser refresh...');
-    await new Promise(r => setTimeout(r, 2000));
-
-    // 5. Query Status & Resume
-    console.log('\n[5] Reconnecting... Querying GET /api/uploads/' + uploadId + '/status for missing chunks');
-    const statusRes = await makeRequest({
-      hostname: 'localhost',
-      port: PORT,
-      path: `/api/uploads/${uploadId}/status`,
-      method: 'GET',
-      headers: { 'Authorization': `Bearer ${token}` }
+    console.log('[4] Uploading chunk 1');
+    const etag1 = await uploadAndConfirmChunk({
+      uploadId,
+      chunkNum: 1,
+      chunkUrl: chunkUrls[0].url,
+      buffer: getChunkBuffer(fileBuffer, 1, CHUNK_SIZE_BYTES),
+      token,
     });
+    console.log(`    Chunk 1 confirmed (ETag: ${etag1})`);
 
-    console.log(`    Progress: ${statusRes.data.progressPercent}% (${statusRes.data.completedChunks}/${statusRes.data.totalChunks} chunks)`);
-    console.log(`    Completed Chunks: [${statusRes.data.completedChunkNumbers.join(', ')}]`);
-    console.log(`    Missing Chunks:   [${statusRes.data.missingChunkNumbers.join(', ')}]`);
-    console.log('    ✓ Resuming upload ONLY for missing chunks [2, 3]...\n');
+    console.log('[!] Simulating network disconnect during chunk 2; waiting 2s before recovery...');
+    await sleep(2000);
 
-    for (const chunkNum of statusRes.data.missingChunkNumbers) {
-      const idx = chunkNum - 1;
-      const startByte = idx * chunkSize;
-      const endByte = Math.min(startByte + chunkSize, totalSize);
-      const chunkBuf = fileBuffer.subarray(startByte, endByte);
+    console.log(`[5] Querying GET /api/uploads/${uploadId}/status`);
+    const statusRes = await apiRequest(`/api/uploads/${uploadId}/status`, { token });
+    const { progressPercent, completedChunks, totalChunks, completedChunkNumbers, missingChunkNumbers } =
+      statusRes.data;
 
-      console.log(`    Uploading Chunk ${chunkNum}...`);
-      const putRes = await uploadBufferToMockUrl(chunkUrls[idx].url, chunkBuf);
-      await makeRequest({
-        hostname: 'localhost',
-        port: PORT,
-        path: `/api/uploads/${uploadId}/chunks/${chunkNum}/confirm`,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }
-      }, JSON.stringify({ etag: putRes.data.etag }));
-      console.log(`    ✓ Chunk ${chunkNum} Uploaded & Confirmed [ETag: ${putRes.data.etag}]`);
+    console.log(
+      `    Progress: ${progressPercent}% (${completedChunks}/${totalChunks}), completed=[${completedChunkNumbers.join(', ')}], missing=[${missingChunkNumbers.join(', ')}]`
+    );
+
+    for (const chunkNum of missingChunkNumbers) {
+      const etag = await uploadAndConfirmChunk({
+        uploadId,
+        chunkNum,
+        chunkUrl: chunkUrls[chunkNum - 1].url,
+        buffer: getChunkBuffer(fileBuffer, chunkNum, CHUNK_SIZE_BYTES),
+        token,
+      });
+      console.log(`    Chunk ${chunkNum} confirmed (ETag: ${etag})`);
     }
   } else {
-    console.log('\n[4] Uploading All Chunks directly to S3 Presigned URLs...');
-    for (let i = 0; i < totalChunks; i++) {
-      const chunkNum = i + 1;
-      const chunkBuf = fileBuffer.subarray(i * chunkSize, (i + 1) * chunkSize);
-
-      const putRes = await uploadBufferToMockUrl(chunkUrls[i].url, chunkBuf);
-      await makeRequest({
-        hostname: 'localhost',
-        port: PORT,
-        path: `/api/uploads/${uploadId}/chunks/${chunkNum}/confirm`,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }
-      }, JSON.stringify({ etag: putRes.data.etag }));
-
-      console.log(`    ✓ Chunk ${chunkNum}/${totalChunks} Uploaded & Confirmed [ETag: ${putRes.data.etag}]`);
+    console.log('[4] Uploading all chunks');
+    for (let chunkNum = 1; chunkNum <= TOTAL_CHUNKS; chunkNum++) {
+      const etag = await uploadAndConfirmChunk({
+        uploadId,
+        chunkNum,
+        chunkUrl: chunkUrls[chunkNum - 1].url,
+        buffer: getChunkBuffer(fileBuffer, chunkNum, CHUNK_SIZE_BYTES),
+        token,
+      });
+      console.log(`    Chunk ${chunkNum}/${TOTAL_CHUNKS} confirmed (ETag: ${etag})`);
     }
   }
 
-  // 6. Finalize Upload
-  console.log('\n[6] Finalizing Multipart Upload...');
-  const finalizeRes = await makeRequest({
-    hostname: 'localhost',
-    port: PORT,
-    path: `/api/uploads/${uploadId}/finalize`,
+  console.log('[6] Finalizing upload');
+  const finalizeRes = await apiRequest(`/api/uploads/${uploadId}/finalize`, {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${token}` }
+    token,
   });
 
-  console.log('==================================================================');
-  console.log('  SUCCESS! File Finalized Successfully:');
-  console.log(`  File ID:   ${finalizeRes.data.fileId}`);
-  console.log(`  Status:    ${finalizeRes.data.status}`);
-  console.log(`  S3 Key:    ${finalizeRes.data.s3Key}`);
-  console.log('==================================================================\n');
+  console.log(
+    `Upload finalized: fileId=${finalizeRes.data.fileId}, status=${finalizeRes.data.status}, s3Key=${finalizeRes.data.s3Key}`
+  );
 }
 
 if (require.main === module) {
-  runDemo().catch(console.error);
+  runDemo().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
 }
 
 module.exports = { runDemo };
