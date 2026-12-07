@@ -3,13 +3,12 @@
   --bg-surface: #faf9f6;
   --bg-card: #ffffff;
   --border-color: #d6d2c8;
-  
+
   --text-main: #1f1e1b;
   --text-muted: #6b675e;
-  
+
   --accent-color: #2b533a;
   --accent-hover: #21402d;
-  --accent-focus: #2b533a;
 
   --state-pending: #e5e2d9;
   --state-uploading: #d97706;
@@ -48,7 +47,6 @@ body {
   flex-direction: column;
 }
 
-/* Typography & Links */
 h1, h2, h3 {
   font-weight: 600;
   color: var(--text-main);
@@ -61,7 +59,6 @@ h1, h2, h3 {
   word-break: break-all;
 }
 
-/* Layout */
 .top-bar {
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-color);
@@ -120,7 +117,6 @@ h1, h2, h3 {
   height: 100%;
 }
 
-/* Cards */
 .card {
   background-color: var(--bg-card);
   border: 1px solid var(--border-color);
@@ -134,7 +130,6 @@ h1, h2, h3 {
   margin-bottom: var(--space-md);
 }
 
-/* Buttons */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -151,7 +146,7 @@ h1, h2, h3 {
 }
 
 .btn:focus-visible {
-  outline: 2px solid var(--accent-focus);
+  outline: 2px solid var(--accent-color);
   outline-offset: 1px;
 }
 
